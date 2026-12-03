@@ -32,6 +32,8 @@ let shapeAnimationStarted = false;
 let lineAnimationStarted = false;
 let projectAmbientVideoObserver = null;
 let projectAmbientScrollRaf = null;
+let projectAmbientInitialStarted = false;
+let projectAmbientInitialReady = false;
 const lineState = {
   width: 0,
   height: 0,
@@ -1763,17 +1765,34 @@ function setVideoSource(video, source, options = {}) {
   if (video.muted) video.setAttribute("muted", "");
   if (video.loop) video.setAttribute("loop", "");
   if (video.autoplay) video.setAttribute("autoplay", "");
+  if (options.poster) video.poster = options.poster;
+  if (options.autoplay) {
+    // Keep the URL out of src until this animation is needed. preload alone
+    // cannot defer a video with autoplay enabled.
+    video.dataset.ambientSource = source;
+    video.preload = "none";
+    video.autoplay = false;
+    video.removeAttribute("autoplay");
+    scheduleProjectAmbientVideoResume();
+    return;
+  }
   if (options.preload) video.preload = options.preload;
   video.src = source;
-  if (options.autoplay) {
-    video.load();
-    playAmbientVideo(video);
-  }
-  if (options.poster) video.poster = options.poster;
+}
+
+function isMediaNearViewport(media, margin = 0) {
+  const rect = media.getBoundingClientRect();
+  const viewportHeight = window.visualViewport?.height || window.innerHeight;
+  return rect.width > 0 && rect.height > 0
+    && rect.top < viewportHeight + margin && rect.bottom > -margin;
 }
 
 function playAmbientVideo(video) {
-  if (!video) return;
+  if (!video || document.hidden || !isMediaNearViewport(video, 220)) return;
+  if (!projectAmbientInitialReady && video.dataset.ambientInitial !== "true") return;
+  const source = video.dataset.ambientSource;
+  if (!source) return;
+  const needsSource = video.getAttribute("src") !== source;
   video.muted = true;
   video.defaultMuted = true;
   video.loop = true;
@@ -1786,20 +1805,15 @@ function playAmbientVideo(video) {
   video.setAttribute("autoplay", "");
   video.setAttribute("playsinline", "");
   video.setAttribute("webkit-playsinline", "");
-  if (video.readyState === HTMLMediaElement.HAVE_NOTHING && (video.currentSrc || video.src)) {
+  if (needsSource) {
+    video.src = source;
     video.load();
   }
   return video.play().catch(() => {});
 }
 
 function getProjectAmbientVideos() {
-  const selector = [
-    ".project-overview-circles video",
-    ".module-one-circle video",
-    "body[data-project=\"skimm-money-newsletter\"] .project-phone-screen video",
-    ".additional-creative video",
-  ].join(", ");
-  return [...document.querySelectorAll(selector)].filter((video) => video.currentSrc || video.src);
+  return [...document.querySelectorAll("video[data-ambient-source]")];
 }
 
 function prepareProjectAmbientVideo(video) {
@@ -1822,9 +1836,8 @@ function observeProjectAmbientVideos(videos) {
   if (!projectAmbientVideoObserver) {
     projectAmbientVideoObserver = new IntersectionObserver((entries) => {
       entries.forEach((entry) => {
-        if (!entry.isIntersecting) return;
-        const video = entry.target.matches("video") ? entry.target : entry.target.querySelector("video");
-        playAmbientVideo(video);
+        if (entry.isIntersecting) playAmbientVideo(entry.target);
+        else entry.target.pause();
       });
     }, { rootMargin: "220px 0px", threshold: 0.01 });
   }
@@ -1832,7 +1845,7 @@ function observeProjectAmbientVideos(videos) {
   videos.forEach((video) => {
     if (video.dataset.ambientObserved === "true") return;
     video.dataset.ambientObserved = "true";
-    projectAmbientVideoObserver.observe(video.closest("figure") || video);
+    projectAmbientVideoObserver.observe(video);
   });
 }
 
@@ -1840,9 +1853,35 @@ function initializeProjectAmbientVideos() {
   const videos = getProjectAmbientVideos();
   videos.forEach((video) => {
     prepareProjectAmbientVideo(video);
-    playAmbientVideo(video);
   });
   observeProjectAmbientVideos(videos);
+  if (!videos.length) return;
+
+  if (!projectAmbientInitialStarted) {
+    projectAmbientInitialStarted = true;
+    // Hydration and layout must finish before deciding what is above the fold.
+    window.requestAnimationFrame(() => {
+      const visibleVideos = getProjectAmbientVideos().filter((video) => isMediaNearViewport(video));
+      visibleVideos.forEach((video) => {
+        video.dataset.ambientInitial = "true";
+        playAmbientVideo(video);
+      });
+      const visibleImages = [...document.querySelectorAll("img[src]")]
+        .filter((image) => isMediaNearViewport(image));
+      const initialMedia = [...visibleVideos, ...visibleImages];
+      let timeout;
+      // A stalled request must not leave the rest of the page blocked forever.
+      const fallback = new Promise((resolve) => { timeout = window.setTimeout(resolve, 8000); });
+      Promise.race([Promise.allSettled(initialMedia.map(waitForMediaReady)), fallback]).then(() => {
+        window.clearTimeout(timeout);
+        projectAmbientInitialReady = true;
+        initializeProjectAmbientVideos();
+      });
+    });
+    return;
+  }
+
+  videos.forEach(playAmbientVideo);
 }
 
 function scheduleProjectAmbientVideoResume() {
@@ -1861,12 +1900,14 @@ function createOverviewCircles(sources) {
   wrap.className = "project-overview-circles";
   wrap.innerHTML = sources.map((source) => `
     <figure class="project-overview-circle">
-      ${source ? `<video muted loop autoplay playsinline preload="auto" src="${source}"></video>` : ""}
+      ${source ? `<video muted loop playsinline preload="none"></video>` : ""}
       <div class="project-overview-placeholder" aria-hidden="true"></div>
     </figure>
   `).join("");
   copy.after(wrap);
-  wrap.querySelectorAll("video").forEach(playAmbientVideo);
+  wrap.querySelectorAll("video").forEach((video, index) => {
+    setVideoSource(video, sources[index], { muted: true, loop: true, autoplay: true });
+  });
 }
 
 function isNearInitialViewport(element) {
@@ -2737,7 +2778,6 @@ function hydrateSecondaryProjectPreviews() {
     if (!source || !media) return;
     const video = document.createElement("video");
     setVideoSource(video, source, { muted: true, loop: true, autoplay: true });
-    video.preload = "metadata";
     video.setAttribute("aria-hidden", "true");
     media.replaceChildren(video);
     media.classList.add("has-video");
@@ -3577,6 +3617,7 @@ function initializeHomeWheelPreview() {
 }
 
 window.addEventListener("resize", () => {
+  scheduleProjectAmbientVideoResume();
   syncVisualViewportWidth();
   scheduleMarqueeFill();
   syncPuckStateFromDom();
